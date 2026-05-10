@@ -1,0 +1,214 @@
+name: Fit Kid Pro — Scheduled Jobs
+
+on:
+  schedule:
+    - cron: '0 2 * * *'    # 2am UTC daily — backup + cleanup
+    - cron: '*/5 * * * *'  # Every 5 min — health monitor
+  workflow_dispatch:        # Manual trigger
+    inputs:
+      job:
+        description: 'Which job to run'
+        required: true
+        type: choice
+        options:
+          - backup
+          - cleanup
+          - health-check
+          - seed-staging
+
+jobs:
+
+  # ─────────────────────────────────────────────────────────────
+  # MongoDB Backup to S3
+  # ─────────────────────────────────────────────────────────────
+  backup:
+    name: Database Backup
+    runs-on: ubuntu-latest
+    if: github.event.schedule == '0 2 * * *' || github.event.inputs.job == 'backup'
+    timeout-minutes: 30
+
+    steps:
+      - name: Install mongodump
+        run: |
+          wget -qO - https://www.mongodb.org/static/pgp/server-7.0.asc | sudo apt-key add -
+          echo "deb [ arch=amd64,arm64 ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-7.0.list
+          sudo apt-get update -q
+          sudo apt-get install -y mongodb-database-tools
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
+
+      - name: Run backup
+        run: |
+          TIMESTAMP=$(date +%Y-%m-%d_%H-%M-%S)
+          BACKUP_DIR="/tmp/backup_${TIMESTAMP}"
+          ARCHIVE="fitkidpro_backup_${TIMESTAMP}.tar.gz"
+
+          echo "Starting MongoDB backup..."
+          mongodump \
+            --uri="${{ secrets.MONGODB_URI }}" \
+            --out="$BACKUP_DIR" \
+            --gzip
+
+          echo "Compressing backup..."
+          tar -czf "/tmp/$ARCHIVE" -C /tmp "backup_${TIMESTAMP}"
+
+          echo "Uploading to S3..."
+          aws s3 cp "/tmp/$ARCHIVE" \
+            "s3://${{ secrets.AWS_S3_BACKUP_BUCKET }}/mongodb/daily/$ARCHIVE" \
+            --storage-class STANDARD_IA
+
+          echo "✅ Backup complete: $ARCHIVE"
+          echo "Size: $(du -sh /tmp/$ARCHIVE | cut -f1)"
+
+      - name: Prune old backups (keep 30 days)
+        run: |
+          CUTOFF=$(date -d '30 days ago' '+%Y-%m-%d')
+          echo "Pruning backups older than $CUTOFF..."
+          aws s3 ls "s3://${{ secrets.AWS_S3_BACKUP_BUCKET }}/mongodb/daily/" \
+            | awk '{print $4}' \
+            | while read file; do
+                DATE=$(echo $file | grep -oP '\d{4}-\d{2}-\d{2}')
+                if [[ "$DATE" < "$CUTOFF" ]]; then
+                  echo "Deleting old backup: $file"
+                  aws s3 rm "s3://${{ secrets.AWS_S3_BACKUP_BUCKET }}/mongodb/daily/$file"
+                fi
+              done
+
+      - name: Notify on backup failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: '{"text":"🔴 *Database backup FAILED* — check GitHub Actions immediately!"}'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+  # ─────────────────────────────────────────────────────────────
+  # Stale Data Cleanup
+  # ─────────────────────────────────────────────────────────────
+  cleanup:
+    name: Stale Data Cleanup
+    runs-on: ubuntu-latest
+    if: github.event.schedule == '0 2 * * *' || github.event.inputs.job == 'cleanup'
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18.x'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run cleanup script
+        run: node -e "
+          require('dotenv').config();
+          const mongoose = require('mongoose');
+          const { Notification, Message } = require('./src/models');
+
+          async function cleanup() {
+            await mongoose.connect(process.env.MONGODB_URI);
+            console.log('Connected to DB');
+
+            const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+            const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+
+            const notifResult = await Notification.deleteMany({
+              isRead: true,
+              createdAt: { \$lt: thirtyDaysAgo }
+            });
+            console.log('Deleted read notifications:', notifResult.deletedCount);
+
+            const msgResult = await Message.deleteMany({
+              isDeleted: true,
+              deletedAt: { \$lt: ninetyDaysAgo }
+            });
+            console.log('Deleted soft-deleted messages:', msgResult.deletedCount);
+
+            await mongoose.disconnect();
+            console.log('Cleanup complete');
+          }
+          cleanup().catch(e => { console.error(e); process.exit(1); });
+        "
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          JWT_SECRET: placeholder
+          JWT_REFRESH_SECRET: placeholder
+
+  # ─────────────────────────────────────────────────────────────
+  # Production Health Monitor (every 5 min)
+  # ─────────────────────────────────────────────────────────────
+  health-monitor:
+    name: Health Monitor
+    runs-on: ubuntu-latest
+    if: github.event.schedule == '*/5 * * * *' || github.event.inputs.job == 'health-check'
+    timeout-minutes: 5
+
+    steps:
+      - name: Check production health
+        id: health
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            --max-time 10 \
+            https://api.fitkidpro.com/health || echo "000")
+          echo "status=$STATUS" >> $GITHUB_OUTPUT
+          echo "HTTP Status: $STATUS"
+
+          if [ "$STATUS" != "200" ]; then
+            echo "❌ Production API is DOWN (HTTP $STATUS)"
+            exit 1
+          fi
+          echo "✅ Production API is healthy"
+
+      - name: Alert on downtime
+        if: failure()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "🚨 *PRODUCTION API IS DOWN* — HTTP ${{ steps.health.outputs.status }}\nhttps://api.fitkidpro.com/health\n<!channel> — immediate attention required!"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+  # ─────────────────────────────────────────────────────────────
+  # Re-seed Staging Database (manual only)
+  # ─────────────────────────────────────────────────────────────
+  seed-staging:
+    name: Re-seed Staging DB
+    runs-on: ubuntu-latest
+    if: github.event.inputs.job == 'seed-staging'
+    environment: staging
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18.x'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run seed script
+        run: npm run seed
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI_STAGING }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET_STAGING }}
+          JWT_REFRESH_SECRET: ${{ secrets.JWT_REFRESH_SECRET_STAGING }}
+          NODE_ENV: staging

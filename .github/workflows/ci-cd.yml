@@ -1,0 +1,468 @@
+name: Fit Kid Pro — CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main        # auto-deploy to production
+      - staging     # auto-deploy to staging
+      - develop     # run tests only
+  pull_request:
+    branches:
+      - main
+      - staging
+
+# Cancel in-progress runs on new push to same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '18.x'
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/fitkidpro-backend
+
+jobs:
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 1: LINT & TEST
+  # Runs on every push and PR
+  # ─────────────────────────────────────────────────────────────
+  test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --eval 'db.runCommand({ping:1})'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run linter
+        run: npm run lint --if-present
+
+      - name: Run tests
+        run: npm test -- --coverage --forceExit
+        env:
+          NODE_ENV: test
+          MONGODB_URI: mongodb://localhost:27017/fitkidpro_test
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: test_jwt_secret_for_ci_only
+          JWT_REFRESH_SECRET: test_refresh_secret_for_ci_only
+          JWT_EXPIRES_IN: 1h
+          PORT: 5001
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          flags: backend
+          fail_ci_if_error: false
+
+      - name: Annotate test results
+        uses: dorny/test-reporter@v1
+        if: always()
+        with:
+          name: Jest Test Results
+          path: coverage/junit.xml
+          reporter: jest-junit
+          fail-on-error: false
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 2: SECURITY AUDIT
+  # Runs on every push
+  # ─────────────────────────────────────────────────────────────
+  security:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run npm audit
+        run: npm audit --audit-level=high
+        continue-on-error: true
+
+      - name: Run Snyk security scan
+        uses: snyk/actions/node@master
+        if: ${{ secrets.SNYK_TOKEN != '' }}
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          args: --severity-threshold=high
+
+      - name: Scan for secrets in code
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD
+          extra_args: --debug --only-verified
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 3: BUILD DOCKER IMAGE
+  # Only runs on main / staging pushes (not PRs)
+  # ─────────────────────────────────────────────────────────────
+  build:
+    name: Build & Push Docker Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [test, security]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging')
+
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tags }}
+      image_digest: ${{ steps.build.outputs.digest }}
+      short_sha: ${{ steps.vars.outputs.short_sha }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set short SHA
+        id: vars
+        run: echo "short_sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=staging,enable=${{ github.ref == 'refs/heads/staging' }}
+
+      - name: Build and push Docker image
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+            GIT_SHA=${{ github.sha }}
+            VERSION=${{ steps.vars.outputs.short_sha }}
+
+      - name: Generate SBOM (Software Bill of Materials)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ steps.vars.outputs.short_sha }}
+          artifact-name: sbom-${{ steps.vars.outputs.short_sha }}.spdx
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 4: DEPLOY TO STAGING
+  # Runs on push to staging branch
+  # ─────────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: build
+    if: github.ref == 'refs/heads/staging'
+    environment:
+      name: staging
+      url: https://api-staging.fitkidpro.com
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy to Railway (Staging)
+        if: ${{ secrets.RAILWAY_TOKEN != '' }}
+        uses: railway-app/railway-action@v1
+        with:
+          service: fitkidpro-backend-staging
+          environment: staging
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+
+      - name: Deploy to Render (Staging)
+        if: ${{ secrets.RENDER_STAGING_DEPLOY_HOOK != '' }}
+        run: |
+          curl -s -X POST "${{ secrets.RENDER_STAGING_DEPLOY_HOOK }}" \
+            -H "Content-Type: application/json" \
+            -d '{"clearCache": false}'
+
+      - name: Wait for deployment to be ready
+        run: |
+          echo "Waiting for staging deployment..."
+          sleep 30
+          STATUS=""
+          for i in {1..12}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://api-staging.fitkidpro.com/health || echo "000")
+            echo "Attempt $i — HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "✅ Staging deployment healthy!"
+              break
+            fi
+            sleep 10
+          done
+          if [ "$STATUS" != "200" ]; then
+            echo "❌ Staging health check failed after 2 minutes"
+            exit 1
+          fi
+
+      - name: Run smoke tests against staging
+        run: |
+          # Basic API smoke tests
+          BASE="https://api-staging.fitkidpro.com"
+
+          echo "Testing health endpoint..."
+          curl -sf "$BASE/health" | grep -q '"status":"ok"' || exit 1
+
+          echo "Testing auth endpoint exists..."
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/auth/login" \
+            -H "Content-Type: application/json" \
+            -d '{"email":"test@test.com","password":"wrong"}')
+          [ "$CODE" = "401" ] || [ "$CODE" = "422" ] || exit 1
+
+          echo "✅ Smoke tests passed"
+
+      - name: Notify Slack — Staging deployed
+        if: always()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "${{ job.status == 'success' && '✅' || '❌' }} *Staging Deploy* — ${{ job.status }}\n Branch: `staging` · <${{ github.event.head_commit.url }}|${{ needs.build.outputs.short_sha }}> · ${{ github.event.head_commit.message }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 5: DEPLOY TO PRODUCTION
+  # Runs on push to main branch only
+  # ─────────────────────────────────────────────────────────────
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: production
+      url: https://api.fitkidpro.com
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy to Railway (Production)
+        if: ${{ secrets.RAILWAY_TOKEN != '' }}
+        uses: railway-app/railway-action@v1
+        with:
+          service: fitkidpro-backend
+          environment: production
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+
+      - name: Deploy to Render (Production)
+        if: ${{ secrets.RENDER_DEPLOY_HOOK != '' }}
+        run: |
+          curl -s -X POST "${{ secrets.RENDER_DEPLOY_HOOK }}" \
+            -H "Content-Type: application/json" \
+            -d '{"clearCache": false}'
+
+      - name: Deploy via SSH to VPS (optional)
+        if: ${{ secrets.VPS_HOST != '' }}
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -e
+            echo "Pulling latest image..."
+            echo ${{ secrets.GITHUB_TOKEN }} | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+
+            echo "Stopping old container..."
+            docker stop fitkidpro-backend || true
+            docker rm   fitkidpro-backend || true
+
+            echo "Starting new container..."
+            docker run -d \
+              --name fitkidpro-backend \
+              --restart unless-stopped \
+              -p 5000:5000 \
+              --env-file /opt/fitkidpro/.env \
+              -v /opt/fitkidpro/logs:/app/logs \
+              ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+
+            echo "Waiting for container..."
+            sleep 10
+            docker ps | grep fitkidpro-backend
+            curl -sf http://localhost:5000/health || exit 1
+            echo "✅ VPS deployment complete"
+
+      - name: Production health check
+        run: |
+          echo "Running production health checks..."
+          sleep 45
+
+          for i in {1..15}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://api.fitkidpro.com/health || echo "000")
+            echo "Attempt $i — HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "✅ Production is healthy!"
+              break
+            fi
+            if [ "$i" = "15" ]; then
+              echo "❌ Production health check failed"
+              exit 1
+            fi
+            sleep 10
+          done
+
+      - name: Run production smoke tests
+        run: |
+          BASE="https://api.fitkidpro.com"
+
+          echo "Health check..."
+          HEALTH=$(curl -sf "$BASE/health")
+          echo $HEALTH | grep -q '"status":"ok"' || exit 1
+          echo "✅ Health OK"
+
+          echo "Auth endpoint check..."
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/auth/login" \
+            -H "Content-Type: application/json" \
+            -d '{"email":"test@test.com","password":"wrong"}')
+          [ "$CODE" = "401" ] || [ "$CODE" = "422" ] || exit 1
+          echo "✅ Auth endpoint OK"
+
+          echo "Leaderboard endpoint check..."
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/leaderboard" \
+            -H "Authorization: Bearer invalid")
+          [ "$CODE" = "401" ] || exit 1
+          echo "✅ Protected routes OK"
+
+          echo "All smoke tests passed ✅"
+
+      - name: Create GitHub Release
+        uses: actions/create-release@v1
+        if: success()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ github.run_number }}
+          release_name: Release v${{ github.run_number }}
+          body: |
+            ## 🚀 Production Deploy — v${{ github.run_number }}
+
+            **Commit:** ${{ needs.build.outputs.short_sha }} — ${{ github.event.head_commit.message }}
+            **Deployed by:** @${{ github.actor }}
+            **Docker image:** `${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest`
+            **Digest:** `${{ needs.build.outputs.image_digest }}`
+
+            ### Changes
+            ${{ github.event.head_commit.message }}
+          draft: false
+          prerelease: false
+
+      - name: Notify Slack — Production deployed
+        if: always()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "${{ job.status == 'success' && '🚀' || '🔥' }} *Production Deploy* — ${{ job.status }}\nCommit: <${{ github.event.head_commit.url }}|${{ needs.build.outputs.short_sha }}> · ${{ github.event.head_commit.message }}\nDeployed by: @${{ github.actor }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 6: ROLLBACK (manual trigger)
+  # ─────────────────────────────────────────────────────────────
+  rollback:
+    name: Rollback Production
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'workflow_dispatch'
+    environment:
+      name: production
+
+    steps:
+      - name: Rollback on Railway
+        if: ${{ secrets.RAILWAY_TOKEN != '' }}
+        run: |
+          echo "Triggering Railway rollback..."
+          curl -X POST "https://backboard.railway.app/graphql/v2" \
+            -H "Authorization: Bearer ${{ secrets.RAILWAY_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{"query":"mutation { deploymentRollback(id: \"${{ secrets.RAILWAY_DEPLOYMENT_ID }}\") { id } }"}'
+
+      - name: Notify Slack — Rollback triggered
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "⏪ *Production Rollback* triggered by @${{ github.actor }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
